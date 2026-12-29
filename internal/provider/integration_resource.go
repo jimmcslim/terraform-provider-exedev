@@ -50,21 +50,28 @@ type integrationResourceModel struct {
 
 // integrationAPIResponse is one entry of `integrations list --json`.
 type integrationAPIResponse struct {
-	Name        string            `json:"name"`
-	Type        string            `json:"type"`
-	Attachments []string          `json:"attachments"`
-	IsTeam      bool              `json:"isTeam"`
-	Comment     string            `json:"comment"`
-	Config      integrationConfig `json:"config"`
+	Name         string            `json:"name"`
+	Type         string            `json:"type"`
+	Repositories []string          `json:"repositories"`
+	Attachments  []string          `json:"attachments"`
+	IsTeam       bool              `json:"isTeam"`
+	Comment      string            `json:"comment"`
+	ReadOnly     bool              `json:"readOnly"`
+	ActAsUser    bool              `json:"actAsUser"`
+	Config       integrationConfig `json:"config"`
 }
 
-// integrationConfig holds the wif-specific fields of an integration.
+// integrationConfig holds the type-specific fields of an integration: the
+// wif fields, and the github ones (repositories, readonly, act_as_user).
 type integrationConfig struct {
-	IssuerID string            `json:"issuer_id"`
-	Subject  string            `json:"subject"`
-	Consumer string            `json:"consumer_type"`
-	Audience string            `json:"audience"`
-	Metadata map[string]string `json:"metadata"`
+	IssuerID     string            `json:"issuer_id"`
+	Subject      string            `json:"subject"`
+	Consumer     string            `json:"consumer_type"`
+	Audience     string            `json:"audience"`
+	Metadata     map[string]string `json:"metadata"`
+	Repositories []string          `json:"repositories"`
+	ReadOnly     bool              `json:"readonly"`
+	ActAsUser    bool              `json:"act_as_user"`
 }
 
 type integrationResource struct {
@@ -281,22 +288,9 @@ func (r *integrationResource) Update(ctx context.Context, req resource.UpdateReq
 		}
 	}
 
-	toAttach, toDetach := diffAttachments(ctx, state.Attach, plan.Attach)
-	for _, spec := range toDetach {
-		cmd := fmt.Sprintf("integrations detach %s %s%s", client.ShellQuote(name), client.ShellQuote(spec), teamFlag(team))
-		tflog.Debug(ctx, "Detaching integration", map[string]any{"cmd": cmd})
-		if _, err := r.client.Exec(cmd); err != nil {
-			resp.Diagnostics.AddError("Detaching integration", err.Error())
-			return
-		}
-	}
-	for _, spec := range toAttach {
-		cmd := fmt.Sprintf("integrations attach %s %s%s", client.ShellQuote(name), client.ShellQuote(spec), teamFlag(team))
-		tflog.Debug(ctx, "Attaching integration", map[string]any{"cmd": cmd})
-		if _, err := r.client.Exec(cmd); err != nil {
-			resp.Diagnostics.AddError("Attaching integration", err.Error())
-			return
-		}
+	if err := syncAttachments(ctx, r.client, name, team, state.Attach, plan.Attach); err != nil {
+		resp.Diagnostics.AddError("Changing integration attachments", err.Error())
+		return
 	}
 
 	in, found, err := r.readIntegration(ctx, name, team)
@@ -351,18 +345,27 @@ func parseIntegrationImportID(id string) (name string, team bool) {
 
 // readIntegration finds an integration by name and scope in `integrations list --json`.
 func (r *integrationResource) readIntegration(ctx context.Context, name string, team bool) (integrationAPIResponse, bool, error) {
-	cmd := "integrations list --json"
-	tflog.Debug(ctx, "Listing integrations", map[string]any{"cmd": cmd})
-	body, err := r.client.Exec(cmd)
-	if err != nil {
-		return integrationAPIResponse{}, false, err
-	}
-	list, err := parseIntegrationList(trimBOM(body))
+	return readIntegration(ctx, r.client, name, team)
+}
+
+func readIntegration(ctx context.Context, c *client.Client, name string, team bool) (integrationAPIResponse, bool, error) {
+	list, err := listIntegrations(ctx, c)
 	if err != nil {
 		return integrationAPIResponse{}, false, err
 	}
 	in, found := findIntegration(list, name, team)
 	return in, found, nil
+}
+
+// listIntegrations runs `integrations list --json`.
+func listIntegrations(ctx context.Context, c *client.Client) ([]integrationAPIResponse, error) {
+	cmd := "integrations list --json"
+	tflog.Debug(ctx, "Listing integrations", map[string]any{"cmd": cmd})
+	body, err := c.Exec(cmd)
+	if err != nil {
+		return nil, err
+	}
+	return parseIntegrationList(trimBOM(body))
 }
 
 func parseIntegrationList(body []byte) ([]integrationAPIResponse, error) {
@@ -432,6 +435,27 @@ func writeMetadataFlags(ctx context.Context, sb *strings.Builder, m types.Map) {
 	}
 }
 
+// syncAttachments detaches and attaches specs so the integration's
+// attachments go from state to plan. It only touches specs in the diff.
+func syncAttachments(ctx context.Context, c *client.Client, name string, team bool, state, plan types.Set) error {
+	toAttach, toDetach := diffAttachments(ctx, state, plan)
+	for _, spec := range toDetach {
+		cmd := fmt.Sprintf("integrations detach %s %s%s", client.ShellQuote(name), client.ShellQuote(spec), teamFlag(team))
+		tflog.Debug(ctx, "Detaching integration", map[string]any{"cmd": cmd})
+		if _, err := c.Exec(cmd); err != nil {
+			return fmt.Errorf("detaching %s: %w", spec, err)
+		}
+	}
+	for _, spec := range toAttach {
+		cmd := fmt.Sprintf("integrations attach %s %s%s", client.ShellQuote(name), client.ShellQuote(spec), teamFlag(team))
+		tflog.Debug(ctx, "Attaching integration", map[string]any{"cmd": cmd})
+		if _, err := c.Exec(cmd); err != nil {
+			return fmt.Errorf("attaching %s: %w", spec, err)
+		}
+	}
+	return nil
+}
+
 // diffAttachments returns the specs to attach and detach to go from state to plan.
 func diffAttachments(ctx context.Context, state, plan types.Set) (toAttach, toDetach []string) {
 	have := make(map[string]bool)
@@ -451,6 +475,20 @@ func diffAttachments(ctx context.Context, state, plan types.Set) (toAttach, toDe
 		}
 	}
 	return toAttach, toDetach
+}
+
+// attachmentsValue turns reported attachments into the attach attribute.
+// None reported is null, unless the prior value is an empty set, which is kept
+// so that `attach = []` doesn't plan a change on every run.
+func attachmentsValue(ctx context.Context, prior types.Set, specs []string) types.Set {
+	if len(specs) == 0 {
+		if !prior.IsNull() && !prior.IsUnknown() && len(prior.Elements()) == 0 {
+			return prior
+		}
+		return types.SetNull(types.StringType)
+	}
+	v, _ := types.SetValueFrom(ctx, types.StringType, specs)
+	return v
 }
 
 func setStrings(ctx context.Context, s types.Set) []string {
@@ -512,12 +550,7 @@ func applyIntegrationResponse(ctx context.Context, m *integrationResourceModel, 
 		m.Metadata = md
 	}
 
-	if len(in.Attachments) > 0 {
-		att, _ := types.SetValueFrom(ctx, types.StringType, in.Attachments)
-		m.Attach = att
-	} else {
-		m.Attach = types.SetNull(types.StringType)
-	}
+	m.Attach = attachmentsValue(ctx, m.Attach, in.Attachments)
 
 	if in.Comment != "" {
 		m.Comment = types.StringValue(in.Comment)

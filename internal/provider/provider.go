@@ -17,7 +17,11 @@ import (
 var _ provider.Provider = &ExeDevProvider{}
 
 // ExeDevProvider is the provider implementation.
-type ExeDevProvider struct{}
+type ExeDevProvider struct {
+	// client, when set, is used instead of one built from the token. Tests
+	// set it to reach a fake exe.dev.
+	client *client.Client
+}
 
 // ExeDevProviderModel maps provider schema data.
 type ExeDevProviderModel struct {
@@ -49,6 +53,11 @@ func (p *ExeDevProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 }
 
 func (p *ExeDevProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
+	if p.client != nil {
+		resp.DataSourceData = p.client
+		resp.ResourceData = p.client
+		return
+	}
 	var config ExeDevProviderModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
@@ -79,6 +88,7 @@ func (p *ExeDevProvider) Resources(_ context.Context) []func() resource.Resource
 		NewVMResource,
 		NewSSHKeyResource,
 		NewIntegrationResource,
+		NewGitHubIntegrationResource,
 	}
 }
 

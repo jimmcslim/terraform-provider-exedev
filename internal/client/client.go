@@ -35,6 +35,14 @@ func New(token string) *Client {
 	}
 }
 
+// NewWithBaseURL returns a Client that sends commands to baseURL instead of
+// https://exe.dev. Tests use it to point the provider at a fake server.
+func NewWithBaseURL(token, baseURL string) *Client {
+	c := New(token)
+	c.baseURL = strings.TrimSuffix(baseURL, "/")
+	return c
+}
+
 // ExecError represents a non-2xx response from the exe.dev API.
 type ExecError struct {
 	StatusCode int
@@ -78,8 +86,8 @@ func (c *Client) Exec(cmd string) ([]byte, error) {
 }
 
 // ShellQuote returns s quoted for use as a single argument in an exe.dev
-// command string. Values are wrapped in single quotes; embedded single quotes
-// are escaped as '\''.
+// command string. Values are wrapped in single quotes; an embedded single
+// quote is closed, escaped and reopened.
 func ShellQuote(s string) string {
 	if s == "" {
 		return "''"
