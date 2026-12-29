@@ -300,3 +300,27 @@ resource "exedev_vm" "app" {
 		},
 	})
 }
+
+// The read-only import plan the acceptance test runs against the real
+// devbox: it must pass, and must send nothing, on the recorded account.
+func TestVMImportPlanOnlyAgainstFake(t *testing.T) {
+	requireTerraform(t)
+	f, c := newFakeExeDev(t, dev01LsFixture, dev01IntegrationsFixture)
+
+	body := `name = "mcslim-dev01"
+  image = "boldsoftware/exeuntu"
+  disk  = "25GB"
+  tags  = ["devbox"]
+  env   = { A = "b" }`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories(c),
+		Steps: []resource.TestStep{{
+			Config:             vmImportPlanConfig("mcslim-dev01", body),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true, // env is recorded in state, an in-place update
+		}},
+	})
+	if w := f.writes(); len(w) > 0 {
+		t.Fatalf("plan-only import sent %q", w)
+	}
+}

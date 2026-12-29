@@ -34,14 +34,43 @@ resource "exedev_ssh_key" "ci" {
 
 # Create a VM
 resource "exedev_vm" "app" {
-  name  = "my-app"
-  image = "ubuntu:22.04"
-  disk  = "20GB"
+  name   = "my-app"
+  image  = "ubuntu:22.04"
+  cpu    = 2
+  memory = "8GB"
+  disk   = "20GB"
+  tags   = ["app"]
 
   env = {
     APP_ENV = "production"
   }
 }
+
+variable "github_repository" {
+  description = "owner/repo for a GitHub integration; needs the exe.dev GitHub App installed for the owner"
+  type        = string
+  default     = ""
+}
+
+# Give every VM tagged "app" access to one GitHub repository
+resource "exedev_github_integration" "app" {
+  count = var.github_repository != "" ? 1 : 0
+
+  name       = "my-app-repo"
+  repository = var.github_repository
+  attach     = ["tag:app"]
+}
+
+# Adopt a VM made outside Terraform; this plans no change when the config matches it
+# import {
+#   to = exedev_vm.existing
+#   id = "some-existing-vm"
+# }
+#
+# resource "exedev_vm" "existing" {
+#   name = "some-existing-vm"
+#   tags = ["devbox"]
+# }
 
 # Look up an existing VM
 # data "exedev_vm" "existing" {
